@@ -1,0 +1,163 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OTTTTER_REPOSITORY: iplustsolution/otttter-framework
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x86_64
+            otttter: otttter-linux-x86_64
+            suffix: ""
+          - os: macos-latest
+            platform: macos-arm64
+            otttter: otttter-macos
+            suffix: ""
+          - os: windows-latest
+            platform: windows-x86_64
+            otttter: otttter-windows-x86_64.exe
+            suffix: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: read the otttter version this app was built with
+        id: version
+        shell: bash
+        run: |
+          test -f .otttter-version || { echo "::error::there is no .otttter-version file. Run 'otttter dev' or 'otttter release' once on your computer and commit the file it writes"; exit 1; }
+          version="$(tr -d ' \r\n' < .otttter-version)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::.otttter-version must hold a version like 0.1.1, got '$version'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::building with otttter $version"
+
+      - name: install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-src --no-self-update
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+
+      - name: install UPX
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y upx-ucl
+
+      - name: download otttter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: otttter-v${{ steps.version.outputs.version }}
+          FILE: ${{ matrix.otttter }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/otttter"
+          cd "$RUNNER_TEMP/otttter"
+          gh release download "$TAG" --repo "$OTTTTER_REPOSITORY" --pattern "$FILE" || { echo "::error::otttter ${TAG#otttter-} for this platform is not published in $OTTTTER_REPOSITORY (looked for $FILE in the release $TAG)"; exit 1; }
+          if gh release download "$TAG" --repo "$OTTTTER_REPOSITORY" --pattern SHA256SUMS 2>/dev/null; then
+            wanted="$(grep " $FILE\$" SHA256SUMS | cut -d' ' -f1)"
+            got="$( (sha256sum "$FILE" 2>/dev/null || shasum -a 256 "$FILE") | cut -d' ' -f1)"
+            [ -n "$wanted" ] && [ "$wanted" = "$got" ] || { echo "::error::$FILE does not match its line in SHA256SUMS"; exit 1; }
+          else
+            echo "::warning::the release $TAG has no SHA256SUMS file, so the download was not checked against a checksum"
+          fi
+          chmod +x "$FILE"
+          reported="$("./$FILE" --version | tr -d '\r')"
+          [ "$reported" = "otttter ${TAG#otttter-v}" ] || { echo "::error::expected 'otttter ${TAG#otttter-v}', the program says '$reported'"; exit 1; }
+          echo "OTTTTER=$RUNNER_TEMP/otttter/$FILE" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.otttter/tailwind
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: otttter-${{ matrix.platform }}-${{ steps.version.outputs.version }}-${{ hashFiles('otttter.toml', 'Cargo.toml') }}
+          restore-keys: |
+            otttter-${{ matrix.platform }}-${{ steps.version.outputs.version }}-
+
+      - name: build the release binary
+        id: release
+        shell: bash
+        env:
+          OTTTTER_FRAMEWORK: embedded
+        run: |
+          "$OTTTTER" release
+          name="$(awk '/^\[app\]/{inside=1; next} /^\[/{inside=0} inside && /^name/{gsub(/[" ]/, "", $0); sub(/^name=/, "", $0); print; exit}' otttter.toml | tr -d '\r')"
+          built="build/$name${{ matrix.suffix }}"
+          test -f "$built" || { echo "::error::otttter release wrote no binary at $built"; exit 1; }
+          git diff --quiet -- .otttter-version || { echo "::error::otttter changed .otttter-version during the build, so this was not the recorded version"; exit 1; }
+          mkdir -p dist
+          cp "$built" "dist/$name-${{ matrix.platform }}${{ matrix.suffix }}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "file=$name-${{ matrix.platform }}${{ matrix.suffix }}" >> "$GITHUB_OUTPUT"
+          ls -l dist
+
+      - name: the binary starts and answers
+        shell: bash
+        env:
+          FILE: ${{ steps.release.outputs.file }}
+        run: |
+          "./dist/$FILE" --host 127.0.0.1 --port 3999 &
+          server=$!
+          status=000
+          for attempt in $(seq 1 30); do
+            status="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3999/ || true)"
+            [ "$status" = "200" ] && break
+            sleep 1
+          done
+          kill "$server" || true
+          [ "$status" = "200" ] || { echo "::error::the home page answered $status"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.release.outputs.file }}
+          path: dist/${{ steps.release.outputs.file }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish the three binaries
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          count="$(ls -1 | wc -l | tr -d ' ')"
+          [ "$count" = "3" ] || { echo "::error::expected three binaries, found $count:"; ls -l; exit 1; }
+          notes="$(printf 'SHA-256\n\n```\n%s\n```\n' "$(sha256sum *)")"
+          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "$notes"
