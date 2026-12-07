@@ -1,0 +1,29 @@
+# otttter app configuration
+[app]
+name = "otttter-framework"
+otttter_version = "0.1.3"
+
+[server]
+host = "127.0.0.1"
+port = 3000
+
+[tailwind]
+cdn = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
+
+[security]
+cookies = []
+# Before going live: the names the site answers for, and whether it is only reached over HTTPS.
+#   hosts = ["example.com", "www.example.com"]
+#   https = true
+hosts = []
+https = false
+# Reverse proxies whose X-Forwarded-For and X-Forwarded-Proto are believed. Only the addresses listed here are
+# believed, so a proxy on this machine must be listed too:
+#   proxies = ["127.0.0.1", "::1"]
+proxies = []
+# true: a visitor who changes network (mobile data, a VPN) keeps their session.
+roaming = false
+
+[release]
+# Every file in public/ ships. true: leave out files in subfolders that no page, stylesheet or source file names.
+prune_unused = false
